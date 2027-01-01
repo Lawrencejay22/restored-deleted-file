@@ -35,16 +35,41 @@ export function isIgnoredSystemFolder(name) {
 }
 
 /**
- * Sector-aligned read from a raw Windows/Linux block/volume file descriptor.
+ * Sector-aligned read from a raw Windows/Linux block/volume file descriptor (capped in 1MB I/O steps).
  */
 export function readAligned(fd, offset, length) {
   const alignedOff = Math.floor(offset / 512) * 512;
   const delta = offset - alignedOff;
   const alignedLen = Math.ceil((delta + length) / 512) * 512;
   const buf = Buffer.allocUnsafe(alignedLen);
-  const bytesRead = fs.readSync(fd, buf, 0, alignedLen, alignedOff);
-  if (bytesRead <= delta) return Buffer.alloc(0);
-  const available = Math.min(length, bytesRead - delta);
+  const STEP = 1024 * 1024;
+  let totalRead = 0;
+  while (totalRead < alignedLen) {
+    const toRead = Math.min(STEP, alignedLen - totalRead);
+    const n = fs.readSync(fd, buf, totalRead, toRead, alignedOff + totalRead);
+    totalRead += n;
+    if (n < toRead) break;
+  }
+  if (totalRead <= delta) return Buffer.alloc(0);
+  const available = Math.min(length, totalRead - delta);
+  return buf.subarray(delta, delta + available);
+}
+
+async function readAlignedAsync(fh, offset, length) {
+  const alignedOff = Math.floor(offset / 512) * 512;
+  const delta = offset - alignedOff;
+  const alignedLen = Math.ceil((delta + length) / 512) * 512;
+  const buf = Buffer.allocUnsafe(alignedLen);
+  const STEP = 1024 * 1024;
+  let totalRead = 0;
+  while (totalRead < alignedLen) {
+    const toRead = Math.min(STEP, alignedLen - totalRead);
+    const { bytesRead } = await fh.read(buf, totalRead, toRead, alignedOff + totalRead);
+    totalRead += bytesRead;
+    if (bytesRead < toRead) break;
+  }
+  if (totalRead <= delta) return Buffer.alloc(0);
+  const available = Math.min(length, totalRead - delta);
   return buf.subarray(delta, delta + available);
 }
 
@@ -132,7 +157,10 @@ function findCr2Info(buf, maxLen) {
         const s = buf.subarray(val, val + 19).toString('ascii');
         const m = /^(\d{4}):(\d{2}):(\d{2}) (\d{2}):(\d{2}):(\d{2})$/.exec(s);
         if (m) {
-          dateTaken = new Date(`${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}`).toISOString();
+          const d = new Date(`${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}`);
+          if (!isNaN(d.getTime())) {
+            dateTaken = d.toISOString();
+          }
         }
       }
     }
@@ -757,255 +785,273 @@ export function startDriveScanJob({ drive, scanState, onItem }) {
     return;
   }
 
-  // Asynchronous chunked raw sector carver (16 MB per tick for fast USB throughput + responsive polling)
-  const CHUNK_SIZE = 16 * 1024 * 1024;
+  // Asynchronous non-blocking raw sector carver (4 MB chunks via fs.promises so HTTP polling never stalls)
+  const CHUNK_SIZE = 4 * 1024 * 1024;
   let cursor = Math.floor(scanStart / 512) * 512;
   let carvedSeq = 1;
 
   scanState.phase = `Deep scanning raw SD card memory (${rawPath})...`;
 
-  const stepChunk = () => {
-    if (scanState.cancelled) {
-      try { fs.closeSync(rawFd); } catch { }
-      scanState.rawFd = null;
-      scanState.status = 'cancelled';
-      scanState.phase = 'Raw memory scan cancelled.';
-      return;
-    }
-
-    if (cursor >= totalBytes) {
-      try { fs.closeSync(rawFd); } catch { }
-      scanState.rawFd = null;
-      scanState.scannedBytes = totalBytes;
-      scanState.status = 'done';
-      scanState.phase = 'Deep raw memory scan complete!';
-      return;
-    }
-
+  const runAsyncCarver = async () => {
+    let fh = null;
     try {
-      const toRead = Math.min(CHUNK_SIZE, totalBytes - cursor);
-      const alignedRead = Math.ceil(toRead / 512) * 512;
-      const chunkBuf = Buffer.allocUnsafe(alignedRead);
-      const bytesRead = fs.readSync(rawFd, chunkBuf, 0, alignedRead, cursor);
-      if (bytesRead <= 0) {
-        cursor = totalBytes;
-        setImmediate(stepChunk);
-        return;
-      }
+      // Close the sync fd used for FAT32 setup and open an async FileHandle for non-blocking I/O
+      try { fs.closeSync(rawFd); } catch { }
+      scanState.rawFd = null;
+      fh = await fs.promises.open(rawPath, 'r');
 
-      const len = Math.min(bytesRead, toRead);
-      let i = 0;
-
-      while (i + 512 <= len) {
-        if (scanState.cancelled) break;
-        const absPos = cursor + i;
-
-        if (seenOffsets.has(absPos)) {
-          i += 512;
+      while (!scanState.cancelled && cursor < totalBytes) {
+        let chunkBuf;
+        let len = 0;
+        try {
+          const toRead = Math.min(CHUNK_SIZE, totalBytes - cursor);
+          const alignedRead = Math.ceil(toRead / 512) * 512;
+          chunkBuf = Buffer.allocUnsafe(alignedRead);
+          const res = await fh.read(chunkBuf, 0, alignedRead, cursor);
+          if (res.bytesRead <= 0) {
+            cursor = totalBytes;
+            break;
+          }
+          len = Math.min(res.bytesRead, toRead);
+        } catch (readErr) {
+          // Skip unreadable flash block and continue scanning the rest of the SD card
+          console.warn(`[SD Scan] Skipping unreadable block at ${cursor}:`, readErr.message);
+          cursor += 65536;
+          scanState.scannedBytes = Math.min(cursor, totalBytes);
           continue;
         }
 
-        // In FAT32, if this cluster is currently allocated to an active file, skip carving it as deleted!
-        if (fatCtx && absPos >= fatCtx.dataStartOffset) {
-          const cl = fatCtx.offsetToCluster(absPos);
-          if (cl >= 2 && fatCtx.getFatEntry(cl) !== 0) {
-            i += fatCtx.clusterSize;
-            continue;
-          }
-          // Check if this free cluster is an orphaned FAT32 subdirectory (LostDir)
-          if ((absPos - fatCtx.dataStartOffset) % fatCtx.clusterSize === 0 && isOrphanedFat32DirStart(chunkBuf, i)) {
-            const lostItems = scanOrphanedDirAt(rawFd, fatCtx, cl, seenOffsets, rawPath);
-            for (const item of lostItems) {
-              onItem({
-                meta: { ...item.meta, id: `lost_${itemCounter++}_${item.meta.id}` },
-                rawSlice: item.rawSlice
-              });
-            }
-            i += fatCtx.clusterSize;
-            continue;
-          }
-        }
+        let i = 0;
+        let jumpedCursor = false;
 
-        const b0 = chunkBuf[i], b1 = chunkBuf[i + 1], b2 = chunkBuf[i + 2], b3 = chunkBuf[i + 3];
-        let candidate = null;
+        while (i + 512 <= len) {
+          if (scanState.cancelled) break;
+          const absPos = cursor + i;
 
-        // Canon CR2 RAW
-        if (b0 === 0x49 && b1 === 0x49 && b2 === 0x2a && b3 === 0x00 && chunkBuf[i + 8] === 0x43 && chunkBuf[i + 9] === 0x52) {
-          candidate = { kind: 'cr2', mimeType: 'image/x-canon-cr2', ext: 'cr2', maxProbe: 40 * 1024 * 1024, minSize: 65536 };
-        }
-        // JPEG
-        else if (b0 === 0xff && b1 === 0xd8 && b2 === 0xff) {
-          candidate = { kind: 'jpg', mimeType: 'image/jpeg', ext: 'jpg', maxProbe: 20 * 1024 * 1024, minSize: 4096 };
-        }
-        // PNG
-        else if (
-          b0 === 0x89 && b1 === 0x50 && b2 === 0x4e && b3 === 0x47 &&
-          chunkBuf[i + 4] === 0x0d && chunkBuf[i + 5] === 0x0a && chunkBuf[i + 6] === 0x1a && chunkBuf[i + 7] === 0x0a
-        ) {
-          candidate = { kind: 'png', mimeType: 'image/png', ext: 'png', maxProbe: 20 * 1024 * 1024, minSize: 1024 };
-        }
-        // RIFF (WEBP / AVI / WAV)
-        else if (b0 === 0x52 && b1 === 0x49 && b2 === 0x46 && b3 === 0x46) {
-          const tag = chunkBuf.subarray(i + 8, i + 12).toString('ascii');
-          if (tag === 'WEBP') candidate = { kind: 'riff', mimeType: 'image/webp', ext: 'webp', maxProbe: 20 * 1024 * 1024, minSize: 512 };
-          else if (tag === 'AVI ') candidate = { kind: 'riff', mimeType: 'video/x-msvideo', ext: 'avi', maxProbe: 64 * 1024 * 1024, minSize: 4096 };
-          else if (tag === 'WAVE') candidate = { kind: 'riff', mimeType: 'audio/wav', ext: 'wav', maxProbe: 64 * 1024 * 1024, minSize: 1024 };
-        }
-        // BMP
-        else if (b0 === 0x42 && b1 === 0x4d && chunkBuf[i + 6] === 0 && chunkBuf[i + 7] === 0) {
-          candidate = { kind: 'bmp', mimeType: 'image/bmp', ext: 'bmp', maxProbe: 16 * 1024 * 1024, minSize: 512 };
-        }
-        // ISO BMFF (MP4 / MOV / M4A)
-        else if (chunkBuf[i + 4] === 0x66 && chunkBuf[i + 5] === 0x74 && chunkBuf[i + 6] === 0x79 && chunkBuf[i + 7] === 0x70) {
-          const ftypSize = chunkBuf.readUInt32BE(i);
-          if (ftypSize >= 16 && ftypSize <= 64) {
-            const brand = chunkBuf.subarray(i + 8, i + 12).toString('ascii').trim();
-            if (/^[a-zA-Z0-9]{2,4}$/.test(brand)) {
-              let mimeType = 'video/mp4';
-              let ext = 'mp4';
-              if (brand === 'qt') { mimeType = 'video/quicktime'; ext = 'mov'; }
-              else if (brand === 'M4A') { mimeType = 'audio/mp4'; ext = 'm4a'; }
-              candidate = { kind: 'bmff', mimeType, ext, maxProbe: 64 * 1024 * 1024, minSize: 2048 };
-            }
-          }
-        }
-        // PDF
-        else if (b0 === 0x25 && b1 === 0x50 && b2 === 0x44 && b3 === 0x46 && chunkBuf[i + 4] === 0x2d) {
-          candidate = { kind: 'pdf', mimeType: 'application/pdf', ext: 'pdf', maxProbe: 25 * 1024 * 1024, minSize: 512 };
-        }
-        // ZIP / Office
-        else if (b0 === 0x50 && b1 === 0x4b && b2 === 0x03 && b3 === 0x04) {
-          candidate = { kind: 'zip', mimeType: 'application/zip', ext: 'zip', maxProbe: 32 * 1024 * 1024, minSize: 256 };
-        }
-
-        if (!candidate) {
-          i += 512;
-          continue;
-        }
-
-        // Probe file end from raw volume (using chunkBuf if contained, or aligned read)
-        let probeBuf;
-        if (candidate.kind === 'cr2') {
-          // CR2 headers/IFDs are in the first 512KB; maxEnd can be up to 40MB
-          probeBuf = i + 512 * 1024 <= len ? chunkBuf.subarray(i, i + 512 * 1024) : readAligned(rawFd, absPos, 512 * 1024);
-        } else {
-          probeBuf =
-            i + candidate.maxProbe <= len
-              ? chunkBuf.subarray(i, i + candidate.maxProbe)
-              : readAligned(rawFd, absPos, Math.min(candidate.maxProbe, totalBytes - absPos));
-        }
-
-        let endRel = -1;
-        let finalMime = candidate.mimeType;
-        let finalExt = candidate.ext;
-        let previewRange = null;
-        let cr2DateTaken = null;
-        let internalOffsets = [];
-
-        if (candidate.kind === 'cr2') {
-          const info = findCr2Info(probeBuf, Math.min(candidate.maxProbe, totalBytes - absPos));
-          if (info) {
-            if (info.previewOffset > 0 && info.previewLength > 0 && info.previewOffset + 3 <= probeBuf.length) {
-              const hasValidJpegPreview =
-                probeBuf[info.previewOffset] === 0xff &&
-                probeBuf[info.previewOffset + 1] === 0xd8 &&
-                probeBuf[info.previewOffset + 2] === 0xff;
-              if (!hasValidJpegPreview) {
-                // Overwritten/zeroed CR2 cluster; skip so user doesn't see broken previewless stubs
-                i += 512;
-                continue;
-              }
-              previewRange = { offset: info.previewOffset, length: info.previewLength };
-              internalOffsets.push(absPos + info.previewOffset);
-            }
-            if (info.thumbOffset > 0) {
-              internalOffsets.push(absPos + info.thumbOffset);
-            }
-            cr2DateTaken = info.dateTaken;
-            endRel = info.end;
-          }
-        } else if (candidate.kind === 'jpg') endRel = findJpegEnd(probeBuf, candidate.maxProbe);
-        else if (candidate.kind === 'png') endRel = findPngEnd(probeBuf, candidate.maxProbe);
-        else if (candidate.kind === 'riff') endRel = findRiffEnd(probeBuf, candidate.maxProbe);
-        else if (candidate.kind === 'bmp') endRel = findBmpEnd(probeBuf, candidate.maxProbe);
-        else if (candidate.kind === 'bmff') endRel = findIsoBmffEnd(probeBuf, candidate.maxProbe);
-        else if (candidate.kind === 'pdf') endRel = findPdfEnd(probeBuf, candidate.maxProbe);
-        else if (candidate.kind === 'zip') {
-          const z = findZipEnd(probeBuf, candidate.maxProbe);
-          if (z) {
-            endRel = z.end;
-            finalMime = z.mimeType;
-            finalExt = z.ext;
-          }
-        }
-
-        if (endRel >= candidate.minSize && absPos + endRel <= totalBytes) {
-          seenOffsets.add(absPos);
-          for (const intOff of internalOffsets) {
-            seenOffsets.add(intOff);
-          }
-          const seq = String(carvedSeq++).padStart(4, '0');
-          const prefix =
-            finalMime.startsWith('image/') ? 'IMG' :
-            finalMime.startsWith('video/') ? 'VID' :
-            finalMime.startsWith('audio/') ? 'AUD' : 'DOC';
-          const outName = `Recovered_${prefix}_${seq}.${finalExt}`;
-          const id = `raw_${itemCounter++}_${absPos}`;
-
-          onItem({
-            meta: {
-              id,
-              name: outName,
-              mimeType: finalMime,
-              size: endRel,
-              modifiedTime: cr2DateTaken || new Date().toISOString(),
-              sourcePath: `${rawPath} @ 0x${absPos.toString(16).toUpperCase()}`,
-              status: 'recovered_carved',
-              backedUp: true,
-              hasPreview: finalMime.startsWith('image/') && (finalMime !== 'image/x-canon-cr2' || !!previewRange)
-            },
-            rawSlice: {
-              rawPath,
-              offset: absPos,
-              size: endRel,
-              mimeType: finalMime,
-              name: outName,
-              previewRange
-            }
-          });
-
-          // For CR2 files, step by 512B instead of jumping 10MB so fragmented/overlapping CR2 headers are never skipped.
-          if (candidate.kind === 'cr2') {
+          if (seenOffsets.has(absPos)) {
             i += 512;
             continue;
           }
 
-          // Advance sector-aligned past non-CR2 carved file
-          const nextAbs = Math.ceil((absPos + endRel) / 512) * 512;
-          if (nextAbs >= cursor + len) {
-            cursor = nextAbs;
-            break;
-          } else {
-            i = nextAbs - cursor;
+          // In FAT32, if this cluster is currently allocated to an active file, skip carving it as deleted!
+          if (fatCtx && absPos >= fatCtx.dataStartOffset) {
+            const cl = fatCtx.offsetToCluster(absPos);
+            if (cl >= 2 && fatCtx.getFatEntry(cl) !== 0) {
+              i += fatCtx.clusterSize;
+              continue;
+            }
+            // Check if this free cluster is an orphaned FAT32 subdirectory (LostDir)
+            if ((absPos - fatCtx.dataStartOffset) % fatCtx.clusterSize === 0 && isOrphanedFat32DirStart(chunkBuf, i)) {
+              const syncFd = fh.fd;
+              const lostItems = scanOrphanedDirAt(syncFd, fatCtx, cl, seenOffsets, rawPath);
+              for (const item of lostItems) {
+                onItem({
+                  meta: { ...item.meta, id: `lost_${itemCounter++}_${item.meta.id}` },
+                  rawSlice: item.rawSlice
+                });
+              }
+              i += fatCtx.clusterSize;
+              continue;
+            }
+          }
+
+          const b0 = chunkBuf[i], b1 = chunkBuf[i + 1], b2 = chunkBuf[i + 2], b3 = chunkBuf[i + 3];
+          let candidate = null;
+
+          // Canon CR2 RAW
+          if (b0 === 0x49 && b1 === 0x49 && b2 === 0x2a && b3 === 0x00 && chunkBuf[i + 8] === 0x43 && chunkBuf[i + 9] === 0x52) {
+            candidate = { kind: 'cr2', mimeType: 'image/x-canon-cr2', ext: 'cr2', maxProbe: 40 * 1024 * 1024, minSize: 65536 };
+          }
+          // JPEG (only valid first markers: APP0..APP15, DQT, SOF, DHT, COM, DRI)
+          else if (
+            b0 === 0xff && b1 === 0xd8 && b2 === 0xff &&
+            ((b3 >= 0xe0 && b3 <= 0xef) || b3 === 0xdb || b3 === 0xc0 || b3 === 0xc2 || b3 === 0xc4 || b3 === 0xfe || b3 === 0xdd)
+          ) {
+            candidate = { kind: 'jpg', mimeType: 'image/jpeg', ext: 'jpg', maxProbe: 16 * 1024 * 1024, minSize: 4096 };
+          }
+          // PNG
+          else if (
+            b0 === 0x89 && b1 === 0x50 && b2 === 0x4e && b3 === 0x47 &&
+            chunkBuf[i + 4] === 0x0d && chunkBuf[i + 5] === 0x0a && chunkBuf[i + 6] === 0x1a && chunkBuf[i + 7] === 0x0a
+          ) {
+            candidate = { kind: 'png', mimeType: 'image/png', ext: 'png', maxProbe: 16 * 1024 * 1024, minSize: 1024 };
+          }
+          // RIFF (WEBP / AVI / WAV)
+          else if (b0 === 0x52 && b1 === 0x49 && b2 === 0x46 && b3 === 0x46) {
+            const tag = chunkBuf.subarray(i + 8, i + 12).toString('ascii');
+            if (tag === 'WEBP') candidate = { kind: 'riff', mimeType: 'image/webp', ext: 'webp', maxProbe: 16 * 1024 * 1024, minSize: 512 };
+            else if (tag === 'AVI ') candidate = { kind: 'riff', mimeType: 'video/x-msvideo', ext: 'avi', maxProbe: 32 * 1024 * 1024, minSize: 4096 };
+            else if (tag === 'WAVE') candidate = { kind: 'riff', mimeType: 'audio/wav', ext: 'wav', maxProbe: 32 * 1024 * 1024, minSize: 1024 };
+          }
+          // BMP
+          else if (b0 === 0x42 && b1 === 0x4d && chunkBuf[i + 6] === 0 && chunkBuf[i + 7] === 0) {
+            candidate = { kind: 'bmp', mimeType: 'image/bmp', ext: 'bmp', maxProbe: 12 * 1024 * 1024, minSize: 512 };
+          }
+          // ISO BMFF (MP4 / MOV / M4A)
+          else if (chunkBuf[i + 4] === 0x66 && chunkBuf[i + 5] === 0x74 && chunkBuf[i + 6] === 0x79 && chunkBuf[i + 7] === 0x70) {
+            const ftypSize = chunkBuf.readUInt32BE(i);
+            if (ftypSize >= 16 && ftypSize <= 64) {
+              const brand = chunkBuf.subarray(i + 8, i + 12).toString('ascii').trim();
+              if (/^[a-zA-Z0-9]{2,4}$/.test(brand)) {
+                let mimeType = 'video/mp4';
+                let ext = 'mp4';
+                if (brand === 'qt') { mimeType = 'video/quicktime'; ext = 'mov'; }
+                else if (brand === 'M4A') { mimeType = 'audio/mp4'; ext = 'm4a'; }
+                candidate = { kind: 'bmff', mimeType, ext, maxProbe: 32 * 1024 * 1024, minSize: 2048 };
+              }
+            }
+          }
+          // PDF
+          else if (b0 === 0x25 && b1 === 0x50 && b2 === 0x44 && b3 === 0x46 && chunkBuf[i + 4] === 0x2d) {
+            candidate = { kind: 'pdf', mimeType: 'application/pdf', ext: 'pdf', maxProbe: 16 * 1024 * 1024, minSize: 512 };
+          }
+          // ZIP / Office
+          else if (b0 === 0x50 && b1 === 0x4b && b2 === 0x03 && b3 === 0x04) {
+            candidate = { kind: 'zip', mimeType: 'application/zip', ext: 'zip', maxProbe: 16 * 1024 * 1024, minSize: 256 };
+          }
+
+          if (!candidate) {
+            i += 512;
             continue;
           }
+
+          let probeBuf;
+          try {
+            if (candidate.kind === 'cr2') {
+              probeBuf = i + 512 * 1024 <= len
+                ? chunkBuf.subarray(i, i + 512 * 1024)
+                : await readAlignedAsync(fh, absPos, 512 * 1024);
+            } else {
+              probeBuf = i + candidate.maxProbe <= len
+                ? chunkBuf.subarray(i, i + candidate.maxProbe)
+                : await readAlignedAsync(fh, absPos, Math.min(candidate.maxProbe, totalBytes - absPos));
+            }
+          } catch {
+            i += 512;
+            continue;
+          }
+
+          let endRel = -1;
+          let finalMime = candidate.mimeType;
+          let finalExt = candidate.ext;
+          let previewRange = null;
+          let cr2DateTaken = null;
+          const internalOffsets = [];
+
+          if (candidate.kind === 'cr2') {
+            const info = findCr2Info(probeBuf, Math.min(candidate.maxProbe, totalBytes - absPos));
+            if (info) {
+              if (info.previewOffset > 0 && info.previewLength > 0 && info.previewOffset + 3 <= probeBuf.length) {
+                const hasValidJpegPreview =
+                  probeBuf[info.previewOffset] === 0xff &&
+                  probeBuf[info.previewOffset + 1] === 0xd8 &&
+                  probeBuf[info.previewOffset + 2] === 0xff;
+                if (!hasValidJpegPreview) {
+                  i += 512;
+                  continue;
+                }
+                previewRange = { offset: info.previewOffset, length: info.previewLength };
+                internalOffsets.push(absPos + info.previewOffset);
+              }
+              if (info.thumbOffset > 0) {
+                internalOffsets.push(absPos + info.thumbOffset);
+              }
+              cr2DateTaken = info.dateTaken;
+              endRel = info.end;
+            }
+          } else if (candidate.kind === 'jpg') endRel = findJpegEnd(probeBuf, candidate.maxProbe);
+          else if (candidate.kind === 'png') endRel = findPngEnd(probeBuf, candidate.maxProbe);
+          else if (candidate.kind === 'riff') endRel = findRiffEnd(probeBuf, candidate.maxProbe);
+          else if (candidate.kind === 'bmp') endRel = findBmpEnd(probeBuf, candidate.maxProbe);
+          else if (candidate.kind === 'bmff') endRel = findIsoBmffEnd(probeBuf, candidate.maxProbe);
+          else if (candidate.kind === 'pdf') endRel = findPdfEnd(probeBuf, candidate.maxProbe);
+          else if (candidate.kind === 'zip') {
+            const z = findZipEnd(probeBuf, candidate.maxProbe);
+            if (z) {
+              endRel = z.end;
+              finalMime = z.mimeType;
+              finalExt = z.ext;
+            }
+          }
+
+          if (endRel >= candidate.minSize && absPos + endRel <= totalBytes) {
+            seenOffsets.add(absPos);
+            for (const intOff of internalOffsets) {
+              seenOffsets.add(intOff);
+            }
+            const seq = String(carvedSeq++).padStart(4, '0');
+            const prefix =
+              finalMime.startsWith('image/') ? 'IMG' :
+              finalMime.startsWith('video/') ? 'VID' :
+              finalMime.startsWith('audio/') ? 'AUD' : 'DOC';
+            const outName = `Recovered_${prefix}_${seq}.${finalExt}`;
+            const id = `raw_${itemCounter++}_${absPos}`;
+
+            onItem({
+              meta: {
+                id,
+                name: outName,
+                mimeType: finalMime,
+                size: endRel,
+                modifiedTime: cr2DateTaken || new Date().toISOString(),
+                sourcePath: `${rawPath} @ 0x${absPos.toString(16).toUpperCase()}`,
+                status: 'recovered_carved',
+                backedUp: true,
+                hasPreview: finalMime.startsWith('image/') && (finalMime !== 'image/x-canon-cr2' || !!previewRange)
+              },
+              rawSlice: {
+                rawPath,
+                offset: absPos,
+                size: endRel,
+                mimeType: finalMime,
+                name: outName,
+                previewRange
+              }
+            });
+
+            if (candidate.kind === 'cr2') {
+              i += 512;
+              continue;
+            }
+
+            const nextAbs = Math.ceil((absPos + endRel) / 512) * 512;
+            if (nextAbs >= cursor + len) {
+              cursor = nextAbs;
+              jumpedCursor = true;
+              break;
+            } else {
+              i = nextAbs - cursor;
+              continue;
+            }
+          }
+
+          i += 512;
         }
 
-        i += 512;
+        if (!jumpedCursor) {
+          cursor += len;
+        }
+        scanState.scannedBytes = Math.min(cursor, totalBytes);
+        await new Promise((r) => setImmediate(r));
       }
 
-      if (i + 512 > len) {
-        cursor += len;
-      }
       scanState.scannedBytes = Math.min(cursor, totalBytes);
-      setImmediate(stepChunk);
+      if (scanState.cancelled) {
+        scanState.status = 'cancelled';
+        scanState.phase = 'Raw memory scan cancelled.';
+      } else {
+        scanState.status = 'done';
+        scanState.phase = 'Deep raw memory scan complete!';
+      }
     } catch (err) {
-      try { fs.closeSync(rawFd); } catch { }
-      scanState.rawFd = null;
       scanState.status = 'error';
       scanState.phase = `Scan error: ${err.message}`;
+    } finally {
+      if (fh) {
+        try { await fh.close(); } catch { }
+      }
     }
   };
 
-  setImmediate(stepChunk);
+  setImmediate(runAsyncCarver);
 }
