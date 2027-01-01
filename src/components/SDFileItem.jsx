@@ -67,25 +67,34 @@ function SDFileItem({
   const [thumbUrl, setThumbUrl] = useState(null);
   const category = file.category || getMediaCategory(file.mimeType, file.name);
   const isImage = category === MEDIA_CATEGORIES.PHOTO && (file.mimeType || '').startsWith('image/');
+  const isBrowserRenderableImage =
+    isImage && !['image/x-canon-cr2', 'image/x-nikon-nef', 'image/x-sony-arw', 'image/x-adobe-dng', 'image/heic', 'image/heif'].includes((file.mimeType || '').toLowerCase());
 
   useEffect(() => {
-    if (file.serverUrl && isImage) {
+    if (file.previewUrl) {
+      setThumbUrl(file.previewUrl);
+      return;
+    }
+    if (file.serverUrl && isBrowserRenderableImage) {
       setThumbUrl(file.serverUrl);
       return;
     }
-    if (!isImage || !file.blob) {
+    const blobToPreview = file.previewBlob || (isBrowserRenderableImage ? file.blob : null);
+    if (!blobToPreview) {
       setThumbUrl(null);
       return;
     }
-    const url = URL.createObjectURL(file.blob);
+    const url = URL.createObjectURL(blobToPreview);
     setThumbUrl(url);
     return () => {
       URL.revokeObjectURL(url);
     };
-  }, [file.blob, file.serverUrl, isImage]);
+  }, [file.blob, file.previewBlob, file.previewUrl, file.serverUrl, isBrowserRenderableImage]);
 
   const canPreview =
-    category === MEDIA_CATEGORIES.PHOTO ||
+    !!thumbUrl ||
+    !!file.hasPreview ||
+    isBrowserRenderableImage ||
     category === MEDIA_CATEGORIES.VIDEO ||
     category === MEDIA_CATEGORIES.AUDIO ||
     file.mimeType === 'application/pdf';

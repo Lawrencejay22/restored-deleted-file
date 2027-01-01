@@ -83,6 +83,8 @@ function SDCardRecovery({ accessToken = null }) {
   const [loadingDrives, setLoadingDrives] = useState(false);
 
   const abortControllerRef = useRef(null);
+  const activeServerScanIdRef = useRef(null);
+  const pollTimerRef = useRef(null);
   const imageInputRef = useRef(null);
   const folderInputRef = useRef(null);
 
@@ -100,6 +102,9 @@ function SDCardRecovery({ accessToken = null }) {
       active = false;
       if (abortControllerRef.current) {
         abortControllerRef.current.abort();
+      }
+      if (pollTimerRef.current) {
+        clearTimeout(pollTimerRef.current);
       }
     };
   }, []);
@@ -137,15 +142,20 @@ function SDCardRecovery({ accessToken = null }) {
       setPreviewUrl(null);
       return;
     }
+    if (previewFile.previewUrl) {
+      setPreviewUrl(previewFile.previewUrl);
+      return;
+    }
     if (previewFile.serverUrl) {
       setPreviewUrl(previewFile.serverUrl);
       return;
     }
-    if (!previewFile.blob) {
+    const blobToUse = previewFile.previewBlob || previewFile.blob;
+    if (!blobToUse) {
       setPreviewUrl(null);
       return;
     }
-    const url = URL.createObjectURL(previewFile.blob);
+    const url = URL.createObjectURL(blobToUse);
     setPreviewUrl(url);
     return () => {
       URL.revokeObjectURL(url);
@@ -161,9 +171,24 @@ function SDCardRecovery({ accessToken = null }) {
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
-  const cancelScan = () => {
+  const cancelScan = async () => {
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
+    }
+    if (activeServerScanIdRef.current) {
+      const id = activeServerScanIdRef.current;
+      activeServerScanIdRef.current = null;
+      if (pollTimerRef.current) {
+        clearTimeout(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
+      try {
+        await fetch(`${SERVER_URL}/api/sdcard/scan/${encodeURIComponent(id)}/cancel`, { method: 'POST' });
+      } catch {
+        // Ignore cancel failure
+      }
+      setScanning(false);
+      setScanStatus('Raw SD card memory scan cancelled. Partial results kept below.');
     }
   };
 
@@ -481,12 +506,35 @@ function SDCardRecovery({ accessToken = null }) {
     }
   };
 
-  // --- 3. Local Server Physical SD Card Scan ---
+  // --- 3. Local Server Physical SD Card Scan (Folders + FAT32 Deleted + Raw Memory Carving) ---
+  const mapServerFiles = (scanId, cardId, rawFiles) =>
+    (rawFiles || []).map((f) => {
+      const baseUrl = `${SERVER_URL}/api/sdcard/file/${encodeURIComponent(scanId)}/${encodeURIComponent(f.id)}`;
+      return {
+        ...f,
+        cardId,
+        category: getMediaCategory(f.mimeType, f.name),
+        serverUrl: baseUrl,
+        previewUrl:
+          f.hasPreview || f.mimeType === 'image/x-canon-cr2'
+            ? `${baseUrl}?preview=1`
+            : f.mimeType?.startsWith('image/')
+              ? baseUrl
+              : null
+      };
+    });
+
   const handleScanLocalDrive = async (drive) => {
+    if (pollTimerRef.current) {
+      clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
     setScanning(true);
     setError(null);
-    setScanProgress({ scannedBytes: 0, totalBytes: 0, foundCount: 0 });
-    setScanStatus(`Scanning drive ${drive.mount} (${drive.label || 'Removable SD'}) via local server...`);
+    setScanProgress({ scannedBytes: 0, totalBytes: drive.size || 0, foundCount: 0 });
+    setScanStatus(`Opening raw SD card memory on ${drive.mount} (${drive.label || 'Removable SD'})...`);
+
+    const cardId = `server_${drive.mount}`;
 
     try {
       const res = await fetch(`${SERVER_URL}/api/sdcard/scan`, {
@@ -498,24 +546,66 @@ function SDCardRecovery({ accessToken = null }) {
         const errData = await res.json().catch(() => ({}));
         throw new Error(errData.error || `Server error (${res.status})`);
       }
-      const data = await res.json();
-      const cardId = `server_${drive.mount}`;
-      const mapped = (data.files || []).map((f) => ({
-        ...f,
-        cardId,
-        category: getMediaCategory(f.mimeType, f.name),
-        serverUrl: `${SERVER_URL}/api/sdcard/file/${encodeURIComponent(data.scanId)}/${encodeURIComponent(f.id)}`
-      }));
+      const startData = await res.json();
+      const scanId = startData.scanId;
+      activeServerScanIdRef.current = scanId;
 
-      setFiles((prev) => [...mapped, ...prev.filter((f) => f.cardId !== cardId)]);
-      const recCount = mapped.filter((f) => f.status !== 'active').length;
-      setScanStatus(
-        `Drive scan complete on ${drive.mount}: ${recCount} recovered/trashed items and ${mapped.length - recCount} active files.`
-      );
+      const applyScanSnapshot = (snap) => {
+        const mapped = mapServerFiles(scanId, cardId, snap.files);
+        setFiles((prev) => [...mapped, ...prev.filter((f) => f.cardId !== cardId)]);
+        const carvedCount = mapped.filter((f) => f.status !== 'active').length;
+        setScanProgress({
+          scannedBytes: snap.scannedBytes || 0,
+          totalBytes: snap.totalBytes || drive.size || 0,
+          foundCount: carvedCount
+        });
+        setScanStatus(snap.phase || `Scanning ${drive.mount}...`);
+        return { mapped, carvedCount };
+      };
+
+      applyScanSnapshot(startData);
+
+      if (startData.status !== 'scanning') {
+        activeServerScanIdRef.current = null;
+        setScanning(false);
+        return;
+      }
+
+      const poll = async () => {
+        if (activeServerScanIdRef.current !== scanId) return;
+        try {
+          const pollRes = await fetch(`${SERVER_URL}/api/sdcard/scan/${encodeURIComponent(scanId)}`);
+          if (!pollRes.ok) throw new Error(`Poll failed (${pollRes.status})`);
+          const snap = await pollRes.json();
+          if (activeServerScanIdRef.current !== scanId) return;
+
+          const { mapped, carvedCount } = applyScanSnapshot(snap);
+
+          if (snap.status === 'scanning') {
+            pollTimerRef.current = setTimeout(poll, 700);
+          } else {
+            activeServerScanIdRef.current = null;
+            setScanning(false);
+            if (snap.status === 'error') {
+              setError(snap.phase || 'Raw SD card scan failed');
+            } else {
+              setScanStatus(
+                `Raw memory scan complete on ${drive.mount}: ${carvedCount} deleted/recovered items and ${mapped.length - carvedCount} active files.`
+              );
+            }
+          }
+        } catch (pollErr) {
+          activeServerScanIdRef.current = null;
+          setScanning(false);
+          setError(`Lost connection during SD scan: ${pollErr.message}`);
+        }
+      };
+
+      pollTimerRef.current = setTimeout(poll, 700);
     } catch (err) {
       console.error('Server drive scan failed:', err);
       setError(`Local drive scan failed: ${err.message}`);
-    } finally {
+      activeServerScanIdRef.current = null;
       setScanning(false);
     }
   };
@@ -903,11 +993,12 @@ function SDCardRecovery({ accessToken = null }) {
                       </div>
                     </div>
                     <button
-                      className="btn btn-xs"
+                      className="btn btn-success btn-xs"
                       onClick={() => handleScanLocalDrive(d)}
                       disabled={scanning}
+                      title="Read raw SD card memory for deleted photos, CR2 RAW, videos & more"
                     >
-                      Scan
+                      Scan Memory
                     </button>
                   </div>
                 ))}
@@ -919,7 +1010,7 @@ function SDCardRecovery({ accessToken = null }) {
             )
           ) : (
             <p style={{ marginTop: '8px' }}>
-              Optional: Run <code>cd server &amp;&amp; npm start</code> to detect physical removable SD drives directly on this computer. Options 1 &amp; 2 work 100% in your browser.
+              To read raw deleted memory directly from an inserted SD card, run <code>cd server &amp;&amp; npm start</code> and click Refresh.
             </p>
           )}
         </div>

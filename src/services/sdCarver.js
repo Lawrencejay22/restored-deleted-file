@@ -513,6 +513,58 @@ function findZipEnd(buf, maxLen) {
 }
 
 /**
+ * Canon CR2 parser: walks TIFF IFD0..IFD3 to obtain the exact CR2 file length
+ * and the embedded IFD0 JPEG preview offset/length.
+ */
+function findCr2Info(buf, maxLen) {
+  if (buf.length < 16) return null;
+  if (
+    buf[0] !== 0x49 || buf[1] !== 0x49 || buf[2] !== 0x2a || buf[3] !== 0x00 ||
+    buf[8] !== 0x43 || buf[9] !== 0x52
+  ) {
+    return null;
+  }
+
+  let ifdOff = readUint32LE(buf, 4);
+  const limit = Math.min(buf.length, maxLen);
+  let maxEnd = 0;
+  let previewOffset = 0;
+  let previewLength = 0;
+  let ifdIndex = 0;
+
+  while (ifdOff >= 16 && ifdOff + 2 < limit && ifdIndex < 8) {
+    const numEntries = readUint16LE(buf, ifdOff);
+    const tableEnd = ifdOff + 2 + numEntries * 12 + 4;
+    if (numEntries === 0 || numEntries > 256 || tableEnd > limit) break;
+
+    let stripOff = 0;
+    let stripLen = 0;
+    for (let i = 0; i < numEntries; i++) {
+      const eOff = ifdOff + 2 + i * 12;
+      const tag = readUint16LE(buf, eOff);
+      const count = readUint32LE(buf, eOff + 4);
+      const val = readUint32LE(buf, eOff + 8);
+      if (tag === 0x0111 && count === 1) stripOff = val;
+      if (tag === 0x0117 && count === 1) stripLen = val;
+    }
+
+    if (ifdIndex === 0 && stripOff > 0 && stripLen > 1024 && stripOff + stripLen <= limit) {
+      previewOffset = stripOff;
+      previewLength = stripLen;
+    }
+    if (stripOff > 0 && stripLen > 0 && stripOff + stripLen <= maxLen) {
+      maxEnd = Math.max(maxEnd, stripOff + stripLen);
+    }
+
+    ifdOff = readUint32LE(buf, ifdOff + 2 + numEntries * 12);
+    ifdIndex++;
+  }
+
+  if (maxEnd < 1024 || maxEnd > buf.length) return null;
+  return { end: maxEnd, previewOffset, previewLength };
+}
+
+/**
  * Carve recoverable files (photos, videos, audio, PDFs, Office/ZIPs) from any Blob
  * using streaming chunked reads so large SD card images don't exhaust memory.
  */
@@ -596,6 +648,13 @@ export async function carveFromBlob(blob, options = {}) {
           candidate = { kind: 'riff', mimeType: 'audio/wav', ext: 'wav', maxProbe: maxSingleFileSize, minSize: 1024 };
         }
       }
+      // Canon CR2 RAW (49 49 2A 00 .. .. .. .. 43 52)
+      else if (
+        chunkBuf[i] === 0x49 && chunkBuf[i + 1] === 0x49 && chunkBuf[i + 2] === 0x2a && chunkBuf[i + 3] === 0x00 &&
+        chunkBuf[i + 8] === 0x43 && chunkBuf[i + 9] === 0x52
+      ) {
+        candidate = { kind: 'cr2', mimeType: 'image/x-canon-cr2', ext: 'cr2', maxProbe: 45 * 1024 * 1024, minSize: 65536 };
+      }
       // BMP
       else if (chunkBuf[i] === 0x42 && chunkBuf[i + 1] === 0x4d && chunkBuf[i + 6] === 0x00 && chunkBuf[i + 7] === 0x00) {
         candidate = { kind: 'bmp', mimeType: 'image/bmp', ext: 'bmp', maxProbe: 20 * 1024 * 1024, minSize: 256 };
@@ -640,11 +699,21 @@ export async function carveFromBlob(blob, options = {}) {
       let endRel = -1;
       let finalMime = candidate.mimeType;
       let finalExt = candidate.ext;
+      let previewRange = null;
 
       if (candidate.kind === 'jpg') endRel = findJpegEnd(probeBuf, neededProbe);
       else if (candidate.kind === 'png') endRel = findPngEnd(probeBuf, neededProbe);
       else if (candidate.kind === 'gif') endRel = findGifEnd(probeBuf, neededProbe);
       else if (candidate.kind === 'riff') endRel = findRiffEnd(probeBuf, neededProbe);
+      else if (candidate.kind === 'cr2') {
+        const cr2Info = findCr2Info(probeBuf, neededProbe);
+        if (cr2Info) {
+          endRel = cr2Info.end;
+          if (cr2Info.previewOffset > 0 && cr2Info.previewLength > 0) {
+            previewRange = { offset: cr2Info.previewOffset, length: cr2Info.previewLength };
+          }
+        }
+      }
       else if (candidate.kind === 'bmp') endRel = findBmpEnd(probeBuf, neededProbe);
       else if (candidate.kind === 'bmff') endRel = findIsoBmffEnd(probeBuf, neededProbe);
       else if (candidate.kind === 'pdf') endRel = findPdfEnd(probeBuf, neededProbe);
@@ -659,6 +728,9 @@ export async function carveFromBlob(blob, options = {}) {
 
       if (endRel >= candidate.minSize) {
         const carvedBlob = blob.slice(absPos, absPos + endRel, finalMime);
+        const previewBlob = previewRange
+          ? blob.slice(absPos + previewRange.offset, absPos + previewRange.offset + previewRange.length, 'image/jpeg')
+          : null;
         const paddedIndex = String(counter++).padStart(4, '0');
         const category = getMediaCategory(finalMime, `.${finalExt}`);
         const prefix =
@@ -683,7 +755,8 @@ export async function carveFromBlob(blob, options = {}) {
           category,
           status: 'recovered_carved',
           backedUp: true,
-          blob: carvedBlob
+          blob: carvedBlob,
+          previewBlob
         };
 
         recovered.push(fileRecord);
