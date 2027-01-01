@@ -1,6 +1,8 @@
 import { useState, useEffect, useCallback } from 'react';
+import { ArrowLeft, HardDrive, LogIn } from 'lucide-react';
 import Login from './components/Login';
 import Dashboard from './components/Dashboard';
+import SDCardRecovery from './components/SDCardRecovery';
 
 const CLIENT_ID = '888567918479-2u63brvod7o9g82t88pb2k7st8gtccu8.apps.googleusercontent.com';
 
@@ -16,6 +18,7 @@ function App() {
   const [accessToken, setAccessToken] = useState(null);
   const [isLoading, setIsLoading] = useState(true);
   const [tokenClient, setTokenClient] = useState(null);
+  const [sdStandaloneMode, setSdStandaloneMode] = useState(false);
 
   const fetchUserProfile = useCallback(async (token) => {
     try {
@@ -180,13 +183,56 @@ function App() {
 
   return (
     <>
-      {!isAuthenticated || !userProfile ? (
-        <Login onLogin={handleLogin} />
-      ) : (
+      {isAuthenticated && userProfile ? (
         <Dashboard
           userProfile={userProfile}
           accessToken={accessToken}
           onLogout={handleLogout}
+          initialMode={sdStandaloneMode ? 'sdcard' : 'drive'}
+        />
+      ) : sdStandaloneMode ? (
+        <div className="dashboard-container">
+          <header className="header glass-panel" style={{ padding: '20px' }}>
+            <div className="profile-section">
+              <div
+                className="profile-pic"
+                style={{
+                  backgroundColor: 'rgba(99, 102, 241, 0.15)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center'
+                }}
+              >
+                <HardDrive size={24} color="var(--accent-color)" />
+              </div>
+              <div className="profile-info">
+                <h2>SD Card Recovery</h2>
+                <p>Restore deleted photos, videos, audio, and documents</p>
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap' }}>
+              <button className="btn" onClick={handleLogin}>
+                <LogIn size={16} />
+                Connect Google Drive
+              </button>
+              <button
+                className="btn"
+                style={{ background: 'rgba(255,255,255,0.08)' }}
+                onClick={() => setSdStandaloneMode(false)}
+              >
+                <ArrowLeft size={16} />
+                Back
+              </button>
+            </div>
+          </header>
+
+          <SDCardRecovery accessToken={null} />
+        </div>
+      ) : (
+        <Login
+          onLogin={handleLogin}
+          onOpenSDCard={() => setSdStandaloneMode(true)}
         />
       )}
     </>

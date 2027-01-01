@@ -5,6 +5,10 @@ import dotenv from 'dotenv';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
+
+const execFileAsync = promisify(execFile);
 
 dotenv.config();
 
@@ -433,6 +437,210 @@ app.post('/api/auth/profile', async (req, res) => {
     console.error('Error fetching user profile', error);
     res.status(500).json({ error: 'Failed to fetch profile' });
   }
+});
+
+// --- Optional Local Physical SD Card Recovery Endpoints ---
+
+const sdScanCache = new Map();
+
+const SD_MIME_MAP = {
+  jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif',
+  webp: 'image/webp', bmp: 'image/bmp', tif: 'image/tiff', tiff: 'image/tiff',
+  cr2: 'image/x-canon-cr2', nef: 'image/x-nikon-nef', arw: 'image/x-sony-arw',
+  dng: 'image/x-adobe-dng', mp4: 'video/mp4', mov: 'video/quicktime',
+  avi: 'video/x-msvideo', mkv: 'video/x-matroska', mp3: 'audio/mpeg',
+  wav: 'audio/wav', m4a: 'audio/mp4', pdf: 'application/pdf',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  zip: 'application/zip', txt: 'text/plain'
+};
+
+function detectMagicMime(buf) {
+  if (!buf || buf.length < 12) return null;
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return { mimeType: 'image/jpeg', ext: 'jpg' };
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return { mimeType: 'image/png', ext: 'png' };
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) return { mimeType: 'image/gif', ext: 'gif' };
+  if (buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46) {
+    const tag = buf.subarray(8, 12).toString('ascii');
+    if (tag === 'WEBP') return { mimeType: 'image/webp', ext: 'webp' };
+    if (tag === 'AVI ') return { mimeType: 'video/x-msvideo', ext: 'avi' };
+    if (tag === 'WAVE') return { mimeType: 'audio/wav', ext: 'wav' };
+  }
+  if (buf.subarray(4, 8).toString('ascii') === 'ftyp') return { mimeType: 'video/mp4', ext: 'mp4' };
+  if (buf.subarray(0, 5).toString('ascii') === '%PDF-') return { mimeType: 'application/pdf', ext: 'pdf' };
+  if (buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04) return { mimeType: 'application/zip', ext: 'zip' };
+  return null;
+}
+
+function isSdRecoveryFolder(name) {
+  const lower = (name || '').toLowerCase();
+  return (
+    lower === '$recycle.bin' ||
+    lower === '.trashes' ||
+    lower.startsWith('.trash') ||
+    lower === 'lost.dir' ||
+    lower === '.thumbnails' ||
+    /^found\.\d{3}$/.test(lower)
+  );
+}
+
+async function listRemovableDrives() {
+  if (process.platform === 'win32') {
+    const psScript = "Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=2' | Select-Object DeviceID, VolumeName, FileSystem, Size, FreeSpace | ConvertTo-Json -Compress";
+    const { stdout } = await execFileAsync('powershell.exe', ['-NoProfile', '-Command', psScript], { timeout: 5000 });
+    const raw = (stdout || '').trim();
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    const arr = Array.isArray(parsed) ? parsed : [parsed];
+    return arr.map((d) => ({
+      mount: `${d.DeviceID}\\`,
+      deviceId: d.DeviceID,
+      label: d.VolumeName || 'Removable SD',
+      fileSystem: d.FileSystem || '',
+      size: Number(d.Size || 0),
+      freeSpace: Number(d.FreeSpace || 0)
+    }));
+  }
+
+  if (process.platform === 'linux') {
+    const { stdout } = await execFileAsync('lsblk', ['-J', '-b', '-o', 'NAME,MOUNTPOINT,LABEL,FSTYPE,SIZE,RM'], { timeout: 5000 });
+    const data = JSON.parse(stdout || '{}');
+    const drives = [];
+    const visit = (dev) => {
+      if (dev.rm && dev.mountpoint) {
+        drives.push({
+          mount: dev.mountpoint,
+          deviceId: `/dev/${dev.name}`,
+          label: dev.label || 'Removable SD',
+          fileSystem: dev.fstype || '',
+          size: Number(dev.size || 0),
+          freeSpace: 0
+        });
+      }
+      if (Array.isArray(dev.children)) dev.children.forEach(visit);
+    };
+    (data.blockdevices || []).forEach(visit);
+    return drives;
+  }
+
+  return [];
+}
+
+app.get('/api/sdcard/drives', async (req, res) => {
+  try {
+    const drives = await listRemovableDrives();
+    res.json({ drives });
+  } catch (err) {
+    console.error('Error listing removable drives:', err.message);
+    res.status(500).json({ error: 'Failed to list removable drives', drives: [] });
+  }
+});
+
+app.post('/api/sdcard/scan', async (req, res) => {
+  const { mount } = req.body || {};
+  if (!mount) {
+    return res.status(400).json({ error: 'Missing drive mount path' });
+  }
+
+  try {
+    const drives = await listRemovableDrives();
+    const matchedDrive = drives.find((d) => path.resolve(d.mount) === path.resolve(mount));
+    if (!matchedDrive) {
+      return res.status(403).json({ error: 'Mount path is not a recognized removable drive' });
+    }
+
+    const scanId = `scan_${Date.now()}`;
+    const fileMap = new Map();
+    const results = [];
+    const maxFiles = 2000;
+
+    const walkDrive = (dirPath, inRecovery = false) => {
+      if (results.length >= maxFiles) return;
+      let entries;
+      try {
+        entries = fs.readdirSync(dirPath, { withFileTypes: true });
+      } catch {
+        return;
+      }
+
+      for (const entry of entries) {
+        if (results.length >= maxFiles) break;
+        const fullPath = path.join(dirPath, entry.name);
+        if (entry.isDirectory()) {
+          if (entry.name === 'System Volume Information') continue;
+          walkDrive(fullPath, inRecovery || isSdRecoveryFolder(entry.name));
+        } else if (entry.isFile()) {
+          try {
+            const stat = fs.statSync(fullPath);
+            if (stat.size === 0) continue;
+
+            const ext = path.extname(entry.name).slice(1).toLowerCase();
+            let mimeType = SD_MIME_MAP[ext] || 'application/octet-stream';
+            let outName = entry.name;
+
+            if (ext === 'chk' || mimeType === 'application/octet-stream') {
+              const fd = fs.openSync(fullPath, 'r');
+              const head = Buffer.alloc(32);
+              fs.readSync(fd, head, 0, 32, 0);
+              fs.closeSync(fd);
+              const magic = detectMagicMime(head);
+              if (magic) {
+                mimeType = magic.mimeType;
+                if (ext === 'chk' || !ext) {
+                  outName = `${path.basename(entry.name, path.extname(entry.name))}.${magic.ext}`;
+                }
+              }
+            }
+
+            const id = `srv_${results.length + 1}`;
+            const status = inRecovery || ext === 'chk' ? 'trash_fragment' : 'active';
+            const meta = {
+              id,
+              name: outName,
+              mimeType,
+              size: stat.size,
+              modifiedTime: stat.mtime.toISOString(),
+              sourcePath: path.relative(matchedDrive.mount, fullPath) || entry.name,
+              status,
+              backedUp: true
+            };
+
+            fileMap.set(id, { fullPath, mimeType, name: outName });
+            results.push(meta);
+          } catch {
+            // Skip inaccessible file
+          }
+        }
+      }
+    };
+
+    walkDrive(matchedDrive.mount, false);
+    sdScanCache.set(scanId, fileMap);
+
+    // Keep only the 3 most recent scans in memory
+    if (sdScanCache.size > 3) {
+      const oldestKey = sdScanCache.keys().next().value;
+      sdScanCache.delete(oldestKey);
+    }
+
+    res.json({ scanId, files: results });
+  } catch (err) {
+    console.error('Error scanning SD drive:', err);
+    res.status(500).json({ error: err.message || 'Failed to scan SD card drive' });
+  }
+});
+
+app.get('/api/sdcard/file/:scanId/:fileId', (req, res) => {
+  const { scanId, fileId } = req.params;
+  const fileMap = sdScanCache.get(scanId);
+  const entry = fileMap?.get(fileId);
+  if (!entry || !fs.existsSync(entry.fullPath)) {
+    return res.status(404).json({ error: 'Recovered file not found' });
+  }
+  res.setHeader('Content-Type', entry.mimeType || 'application/octet-stream');
+  res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(entry.name)}"`);
+  fs.createReadStream(entry.fullPath).pipe(res);
 });
 
 app.listen(PORT, () => {

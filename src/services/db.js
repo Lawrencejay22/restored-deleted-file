@@ -1,6 +1,7 @@
 const DB_NAME = 'GoogleDriveBackupDB';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_NAME = 'files';
+const SD_STORE_NAME = 'sd_files';
 
 export function openDB() {
   return new Promise((resolve, reject) => {
@@ -9,6 +10,9 @@ export function openDB() {
       const db = e.target.result;
       if (!db.objectStoreNames.contains(STORE_NAME)) {
         db.createObjectStore(STORE_NAME, { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains(SD_STORE_NAME)) {
+        db.createObjectStore(SD_STORE_NAME, { keyPath: 'id' });
       }
     };
     request.onsuccess = (e) => resolve(e.target.result);
@@ -108,5 +112,81 @@ export async function updateFileStatus(id, status) {
       }
     };
     getReq.onerror = (e) => reject(e.target.error);
+  });
+}
+
+// --- SD Card Recovery & Snapshot Storage ---
+
+export async function saveSDFileBackup(item) {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction(SD_STORE_NAME, 'readwrite');
+    const store = transaction.objectStore(SD_STORE_NAME);
+    const request = store.put(item);
+    request.onsuccess = () => resolve();
+    request.onerror = (e) => reject(e.target.error);
+  });
+}
+
+export async function saveMultipleSDFileBackups(items) {
+  if (!items || items.length === 0) return;
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction(SD_STORE_NAME, 'readwrite');
+    const store = transaction.objectStore(SD_STORE_NAME);
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = (e) => reject(e.target.error);
+    for (const item of items) {
+      store.put(item);
+    }
+  });
+}
+
+export async function getAllSDFiles(cardId = null) {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction(SD_STORE_NAME, 'readonly');
+    const store = transaction.objectStore(SD_STORE_NAME);
+    const request = store.getAll();
+    request.onsuccess = (e) => {
+      const all = e.target.result || [];
+      resolve(cardId ? all.filter(f => f.cardId === cardId) : all);
+    };
+    request.onerror = (e) => reject(e.target.error);
+  });
+}
+
+export async function deleteSDFile(id) {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction(SD_STORE_NAME, 'readwrite');
+    const store = transaction.objectStore(SD_STORE_NAME);
+    const request = store.delete(id);
+    request.onsuccess = () => resolve();
+    request.onerror = (e) => reject(e.target.error);
+  });
+}
+
+export async function clearSDFiles(cardId = null) {
+  if (!cardId) {
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+      const transaction = db.transaction(SD_STORE_NAME, 'readwrite');
+      const store = transaction.objectStore(SD_STORE_NAME);
+      const request = store.clear();
+      request.onsuccess = () => resolve();
+      request.onerror = (e) => reject(e.target.error);
+    });
+  }
+  const existing = await getAllSDFiles(cardId);
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction(SD_STORE_NAME, 'readwrite');
+    const store = transaction.objectStore(SD_STORE_NAME);
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = (e) => reject(e.target.error);
+    for (const item of existing) {
+      store.delete(item.id);
+    }
   });
 }

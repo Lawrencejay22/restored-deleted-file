@@ -1,9 +1,11 @@
 import { useState, useEffect, useRef, useCallback, Fragment } from 'react';
-import { LogOut, Trash2, RefreshCw, RotateCcw, FileCheck, Clock, AlertTriangle, Settings, LayoutGrid, List, ChevronDown, ChevronUp, ChevronRight } from 'lucide-react';
+import { LogOut, Trash2, RefreshCw, RotateCcw, FileCheck, Clock, AlertTriangle, Settings, LayoutGrid, List, ChevronDown, ChevronUp, ChevronRight, HardDrive, Cloud } from 'lucide-react';
 import FileItem from './FileItem';
+import SDCardRecovery from './SDCardRecovery';
 import { saveFileBackup, getAllBackupFiles, deleteBackupFile, updateFileStatus, saveMultipleFileBackups } from '../services/db';
 
-function Dashboard({ userProfile, accessToken, onLogout }) {
+function Dashboard({ userProfile, accessToken, onLogout, initialMode = 'drive' }) {
+  const [mode, setMode] = useState(initialMode);
   const userId = userProfile?.id || userProfile?.email || 'default_user';
   const [files, setFiles] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -828,15 +830,17 @@ function Dashboard({ userProfile, accessToken, onLogout }) {
         </div>
 
         <div style={{ display: 'flex', gap: '12px' }}>
-          <button
-            className="btn btn-success"
-            onClick={syncGoogleDrive}
-            title="Sync & Refresh backups"
-            disabled={syncing || loading}
-          >
-            <RefreshCw size={18} className={syncing ? 'spin' : ''} />
-            Sync
-          </button>
+          {mode === 'drive' && (
+            <button
+              className="btn btn-success"
+              onClick={syncGoogleDrive}
+              title="Sync & Refresh backups"
+              disabled={syncing || loading}
+            >
+              <RefreshCw size={18} className={syncing ? 'spin' : ''} />
+              Sync
+            </button>
+          )}
           <button className="btn btn-danger" onClick={onLogout} disabled={loading}>
             <LogOut size={18} />
             Logout
@@ -844,6 +848,30 @@ function Dashboard({ userProfile, accessToken, onLogout }) {
         </div>
       </header>
 
+      {/* Top-Level Mode Switcher */}
+      <div className="mode-switcher">
+        <button
+          type="button"
+          className={`mode-tab ${mode === 'drive' ? 'active' : ''}`}
+          onClick={() => setMode('drive')}
+        >
+          <Cloud size={16} />
+          Google Drive
+        </button>
+        <button
+          type="button"
+          className={`mode-tab ${mode === 'sdcard' ? 'active' : ''}`}
+          onClick={() => setMode('sdcard')}
+        >
+          <HardDrive size={16} />
+          SD Card Recovery
+        </button>
+      </div>
+
+      {mode === 'sdcard' ? (
+        <SDCardRecovery accessToken={accessToken} />
+      ) : (
+      <>
       {/* Stats Bar */}
       <div style={{
         display: 'grid',
@@ -1283,6 +1311,8 @@ function Dashboard({ userProfile, accessToken, onLogout }) {
 
           return renderList(activeList);
         })()
+      )}
+      </>
       )}
     </div>
   );
