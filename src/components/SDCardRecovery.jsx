@@ -1536,6 +1536,32 @@ function SDCardRecovery({ accessToken = null }) {
                   <Download size={14} />
                   Restore
                 </button>
+                {previewFile.mimeType === 'image/x-canon-cr2' && previewUrl && (
+                  <button
+                    className="btn btn-xs"
+                    style={{ background: 'rgba(255,255,255,0.12)' }}
+                    onClick={async () => {
+                      try {
+                        const res = await fetch(previewUrl);
+                        const blob = await res.blob();
+                        const url = URL.createObjectURL(blob);
+                        const a = document.createElement('a');
+                        a.href = url;
+                        a.download = previewFile.name.replace(/\.cr2$/i, '.jpg');
+                        document.body.appendChild(a);
+                        a.click();
+                        a.parentNode.removeChild(a);
+                        URL.revokeObjectURL(url);
+                      } catch (err) {
+                        alert(`JPG download failed: ${err.message}`);
+                      }
+                    }}
+                    title="Download embedded full-resolution JPEG preview"
+                  >
+                    <Download size={14} />
+                    Save JPG
+                  </button>
+                )}
                 {accessToken && (
                   <button className="btn btn-xs" onClick={() => handleUploadToDrive(previewFile)}>
                     <UploadCloud size={14} />
