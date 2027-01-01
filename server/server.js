@@ -540,6 +540,8 @@ app.post('/api/sdcard/scan', async (req, res) => {
       sdScanCache.delete(oldestKey);
     }
 
+    console.log(`[SD Scan] Starting scan ${scanId} on ${matchedDrive.mount} (${matchedDrive.label})`);
+
     startDriveScanJob({
       drive: matchedDrive,
       scanState,

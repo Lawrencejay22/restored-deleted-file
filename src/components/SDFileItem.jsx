@@ -120,6 +120,7 @@ function SDFileItem({
                 alt={file.name}
                 className="sd-thumb-inline"
                 onClick={() => canPreview && onPreview(file)}
+                onError={() => setThumbUrl(null)}
               />
             ) : (
               <span className="file-icon-inline" style={{ color: 'var(--accent-color)', display: 'flex' }}>
@@ -197,7 +198,13 @@ function SDFileItem({
         title={canPreview ? 'Click to preview' : undefined}
       >
         {thumbUrl ? (
-          <img src={thumbUrl} alt={file.name} className="sd-preview-img" loading="lazy" />
+          <img
+            src={thumbUrl}
+            alt={file.name}
+            className="sd-preview-img"
+            loading="lazy"
+            onError={() => setThumbUrl(null)}
+          />
         ) : (
           <div className="sd-preview-icon">{getCategoryIcon(category, 40)}</div>
         )}

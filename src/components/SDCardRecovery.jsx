@@ -913,6 +913,52 @@ function SDCardRecovery({ accessToken = null }) {
         onChange={handleFallbackFolderInput}
       />
 
+      {/* Connected Physical SD Card Quick-Scan Banner */}
+      {serverAvailable && localDrives.length > 0 && (
+        <div
+          className="glass-panel"
+          style={{
+            padding: '18px 22px',
+            marginBottom: '20px',
+            borderLeft: '4px solid var(--success-color)',
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '16px',
+            background: 'rgba(16, 185, 129, 0.08)'
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: '14px', minWidth: 0 }}>
+            <div className="sd-source-icon" style={{ background: 'rgba(16, 185, 129, 0.18)', flexShrink: 0 }}>
+              <HardDrive size={26} color="var(--success-color)" />
+            </div>
+            <div>
+              <h3 style={{ margin: 0, fontSize: '16px', color: 'var(--text-primary)' }}>
+                SD Card Ready: {localDrives[0].mount} {localDrives[0].label ? `(${localDrives[0].label})` : ''}
+              </h3>
+              <p style={{ margin: '4px 0 0', fontSize: '13px', color: 'var(--text-secondary)' }}>
+                {localDrives[0].fileSystem || 'Removable'} • {formatBytes(localDrives[0].size)} — Scan raw SD card memory to find &amp; preview permanently deleted Canon <code>.CR2</code>, <code>.JPG</code>, videos &amp; more.
+              </p>
+            </div>
+          </div>
+          <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+            {localDrives.map((d) => (
+              <button
+                key={d.mount}
+                className="btn btn-success"
+                onClick={() => handleScanLocalDrive(d)}
+                disabled={scanning}
+                style={{ padding: '12px 20px', fontSize: '14px' }}
+              >
+                <FileSearch size={18} />
+                Scan {d.mount} Deleted Photos &amp; Files
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Action Hero / Scan Sources */}
       <div className="sd-sources-grid">
         <div className="glass-panel sd-source-card">
@@ -1345,28 +1391,51 @@ function SDCardRecovery({ accessToken = null }) {
           <HardDrive size={48} />
           <h3>Ready to Recover SD Card Files</h3>
           <p style={{ maxWidth: '520px', margin: '8px auto 0', lineHeight: 1.6 }}>
-            Choose <strong>Select SD Card Folder</strong> to scan your card&apos;s folders, trash, <code>FOUND.000/*.CHK</code> &amp;{' '}
-            <code>.thumbdata</code> fragments — or use <strong>Deep Scan SD Image</strong> on a <code>.img/.dd/.raw</code> backup to carve deleted photos, videos, audio, and documents.
+            {serverAvailable && localDrives.length > 0
+              ? `Click "Scan ${localDrives[0].mount} Deleted Photos & Files" above to read raw SD memory and recover deleted .CR2, .JPG, video, and document files.`
+              : 'Choose Select SD Card Folder or Deep Scan SD Image (.img/.dd/.raw) to recover deleted photos, videos, audio, and documents.'}
           </p>
+          {serverAvailable && localDrives.length > 0 && (
+            <button
+              className="btn btn-success"
+              style={{ marginTop: '16px' }}
+              onClick={() => handleScanLocalDrive(localDrives[0])}
+              disabled={scanning}
+            >
+              <FileSearch size={18} />
+              Scan {localDrives[0].mount} Deleted Photos Now
+            </button>
+          )}
         </div>
       ) : filteredFiles.length === 0 ? (
         <div className="empty-state glass-panel">
           <HardDrive size={44} />
-          <h3>No Matching Files in Current Filter</h3>
-          <p style={{ marginTop: '8px' }}>
+          <h3>No Deleted Files Found in This View</h3>
+          <p style={{ marginTop: '8px', maxWidth: '540px', marginLeft: 'auto', marginRight: 'auto', lineHeight: 1.5 }}>
             {statusFilter === 'recoverable' && activeCardFiles.length > 0
-              ? `All ${activeCardFiles.length} scanned files are active on the SD card. Switch "Show" to "All Files" or create a Snapshot.`
+              ? `Folder scan only sees the ${activeCardFiles.length} active files on the card. To find permanently deleted photos (.CR2 / .JPG) in unallocated memory, run a Raw Memory Scan.`
               : 'Try changing your search query or category filter.'}
           </p>
-          {statusFilter === 'recoverable' && activeCardFiles.length > 0 && (
-            <button
-              className="btn"
-              style={{ marginTop: '16px' }}
-              onClick={() => setStatusFilter('all')}
-            >
-              Show All {files.length} Files
-            </button>
-          )}
+          <div style={{ display: 'flex', gap: '12px', justifyContent: 'center', flexWrap: 'wrap', marginTop: '16px' }}>
+            {serverAvailable && localDrives.length > 0 && statusFilter === 'recoverable' && (
+              <button
+                className="btn btn-success"
+                onClick={() => handleScanLocalDrive(localDrives[0])}
+                disabled={scanning}
+              >
+                <FileSearch size={16} />
+                Scan {localDrives[0].mount} Raw Memory for Deleted Photos
+              </button>
+            )}
+            {statusFilter === 'recoverable' && activeCardFiles.length > 0 && (
+              <button
+                className="btn"
+                onClick={() => setStatusFilter('all')}
+              >
+                Show All {files.length} Active Files
+              </button>
+            )}
+          </div>
         </div>
       ) : layoutView === 'list' ? (
         <div className="files-table-container glass-panel" style={{ overflowX: 'auto' }}>

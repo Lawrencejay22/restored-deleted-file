@@ -107,6 +107,8 @@ function findCr2Info(buf, maxLen) {
   let maxEnd = 0;
   let previewOffset = 0;
   let previewLength = 0;
+  let thumbOffset = 0;
+  let dateTaken = null;
   let ifdIndex = 0;
 
   while (ifdOff >= 16 && ifdOff + 2 < bufLimit && ifdIndex < 8) {
@@ -116,6 +118,7 @@ function findCr2Info(buf, maxLen) {
 
     let stripOff = 0;
     let stripLen = 0;
+    let jifOff = 0;
     for (let i = 0; i < numEntries; i++) {
       const eOff = ifdOff + 2 + i * 12;
       const tag = buf.readUInt16LE(eOff);
@@ -123,11 +126,23 @@ function findCr2Info(buf, maxLen) {
       const val = buf.readUInt32LE(eOff + 8);
       if (tag === 0x0111 && count === 1) stripOff = val;
       if (tag === 0x0117 && count === 1) stripLen = val;
+      if (tag === 0x0201 && count === 1) jifOff = val;
+      // ModifyDate (0x0132): 20-byte ASCII "YYYY:MM:DD HH:MM:SS\0"
+      if (tag === 0x0132 && count === 20 && val > 16 && val + 19 <= bufLimit && !dateTaken) {
+        const s = buf.subarray(val, val + 19).toString('ascii');
+        const m = /^(\d{4}):(\d{2}):(\d{2}) (\d{2}):(\d{2}):(\d{2})$/.exec(s);
+        if (m) {
+          dateTaken = new Date(`${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}`).toISOString();
+        }
+      }
     }
 
     if (ifdIndex === 0 && stripOff > 0 && stripLen > 1024 && stripOff + stripLen <= maxLen) {
       previewOffset = stripOff;
       previewLength = stripLen;
+    }
+    if (ifdIndex === 1 && jifOff > 0) {
+      thumbOffset = jifOff;
     }
     if (stripOff > 0 && stripLen > 0 && stripOff + stripLen <= maxLen) {
       maxEnd = Math.max(maxEnd, stripOff + stripLen);
@@ -138,7 +153,7 @@ function findCr2Info(buf, maxLen) {
   }
 
   if (maxEnd < 1024) return null;
-  return { end: maxEnd, previewOffset, previewLength };
+  return { end: maxEnd, previewOffset, previewLength, thumbOffset, dateTaken };
 }
 
 function findJpegEnd(buf, maxLen) {
@@ -634,7 +649,7 @@ export function startDriveScanJob({ drive, scanState, onItem }) {
 
   // Phase 1: Walk mounted filesystem (skipping Spotlight/System Volume Info)
   const walkFs = (dirPath, inRecovery = false) => {
-    if (scanState.cancelled || scanState.files.length >= 3000) return;
+    if (scanState.cancelled || scanState.files.length >= 10000) return;
     let entries;
     try {
       entries = fs.readdirSync(dirPath, { withFileTypes: true });
@@ -643,7 +658,7 @@ export function startDriveScanJob({ drive, scanState, onItem }) {
     }
 
     for (const entry of entries) {
-      if (scanState.cancelled || scanState.files.length >= 3000) break;
+      if (scanState.cancelled || scanState.files.length >= 10000) break;
       const fullPath = path.join(dirPath, entry.name);
       if (entry.isDirectory()) {
         if (isIgnoredSystemFolder(entry.name)) continue;
@@ -742,8 +757,8 @@ export function startDriveScanJob({ drive, scanState, onItem }) {
     return;
   }
 
-  // Asynchronous chunked raw sector carver (4 MB per tick so HTTP polling remains instant!)
-  const CHUNK_SIZE = 4 * 1024 * 1024;
+  // Asynchronous chunked raw sector carver (16 MB per tick for fast USB throughput + responsive polling)
+  const CHUNK_SIZE = 16 * 1024 * 1024;
   let cursor = Math.floor(scanStart / 512) * 512;
   let carvedSeq = 1;
 
@@ -884,6 +899,8 @@ export function startDriveScanJob({ drive, scanState, onItem }) {
         let finalMime = candidate.mimeType;
         let finalExt = candidate.ext;
         let previewRange = null;
+        let cr2DateTaken = null;
+        let internalOffsets = [];
 
         if (candidate.kind === 'cr2') {
           const info = findCr2Info(probeBuf, Math.min(candidate.maxProbe, totalBytes - absPos));
@@ -899,7 +916,12 @@ export function startDriveScanJob({ drive, scanState, onItem }) {
                 continue;
               }
               previewRange = { offset: info.previewOffset, length: info.previewLength };
+              internalOffsets.push(absPos + info.previewOffset);
             }
+            if (info.thumbOffset > 0) {
+              internalOffsets.push(absPos + info.thumbOffset);
+            }
+            cr2DateTaken = info.dateTaken;
             endRel = info.end;
           }
         } else if (candidate.kind === 'jpg') endRel = findJpegEnd(probeBuf, candidate.maxProbe);
@@ -919,6 +941,9 @@ export function startDriveScanJob({ drive, scanState, onItem }) {
 
         if (endRel >= candidate.minSize && absPos + endRel <= totalBytes) {
           seenOffsets.add(absPos);
+          for (const intOff of internalOffsets) {
+            seenOffsets.add(intOff);
+          }
           const seq = String(carvedSeq++).padStart(4, '0');
           const prefix =
             finalMime.startsWith('image/') ? 'IMG' :
@@ -933,7 +958,7 @@ export function startDriveScanJob({ drive, scanState, onItem }) {
               name: outName,
               mimeType: finalMime,
               size: endRel,
-              modifiedTime: new Date().toISOString(),
+              modifiedTime: cr2DateTaken || new Date().toISOString(),
               sourcePath: `${rawPath} @ 0x${absPos.toString(16).toUpperCase()}`,
               status: 'recovered_carved',
               backedUp: true,
@@ -949,7 +974,13 @@ export function startDriveScanJob({ drive, scanState, onItem }) {
             }
           });
 
-          // Advance sector-aligned past carved file
+          // For CR2 files, step by 512B instead of jumping 10MB so fragmented/overlapping CR2 headers are never skipped.
+          if (candidate.kind === 'cr2') {
+            i += 512;
+            continue;
+          }
+
+          // Advance sector-aligned past non-CR2 carved file
           const nextAbs = Math.ceil((absPos + endRel) / 512) * 512;
           if (nextAbs >= cursor + len) {
             cursor = nextAbs;
